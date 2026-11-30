@@ -38,6 +38,13 @@ pub struct Run {
     /// chuỗi này. emit_run ưu tiên byte_range trước, rồi tới drawing_xml.
     /// None cho run thường và ảnh gốc.
     pub drawing_xml: Option<String>,
+    /// Chữ hiển thị của khối chỉ-đọc (textbox, công thức, đoạn đã xoá khi
+    /// track changes). Các run này có is_drawing=true: giữ nguyên byte.
+    pub label: Option<String>,
+    /// Nằm trong <w:ins>/<w:moveTo>: chỉ tô màu khi hiển thị.
+    pub inserted: bool,
+    /// Đích của link bao quanh run: "#bookmark", "rid:rId5" hoặc URL.
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,6 +60,11 @@ pub struct RunStyle {
     /// trong <w:rFonts w:ascii="..." w:hAnsi="..."/>. Mình lấy ascii là
     /// chính (font cho ký tự latin), fallback hAnsi.
     pub font_name: Option<String>,
+    /// <w:u w:val="..."> (single, double, wave...). None = không gạch chân.
+    pub underline: Option<String>,
+    pub strike: bool,
+    /// <w:vertAlign>: "superscript" | "subscript".
+    pub vert: Option<String>,
 }
 
 impl RunStyle {
@@ -63,6 +75,9 @@ impl RunStyle {
             && self.color_hex.is_none()
             && self.highlight.is_none()
             && self.font_name.is_none()
+            && self.underline.is_none()
+            && !self.strike
+            && self.vert.is_none()
     }
 }
 
@@ -78,6 +93,10 @@ pub enum ParaContext {
     /// true cho paragraph đầu tiên của 1 cell (paragraph thứ 2+ trong cùng
     /// cell render mà không có prefix col header).
     TableCell {
+        /// Thứ tự bảng ngoài cùng: tách 2 bảng dính liền nhau.
+        table_id: u32,
+        /// Màu nền ô (hex).
+        fill: Option<String>,
         #[allow(dead_code)]
         table_depth: u32,
         is_first_in_row: bool,
@@ -86,6 +105,10 @@ pub enum ParaContext {
         #[allow(dead_code)]
         row_idx: u32,
         is_first_in_cell: bool,
+        /// Số cột lưới ô chiếm (gridSpan, cộng gridBefore ở ô đầu dòng).
+        col_span: u32,
+        /// Phần nối tiếp của ô gộp dọc (vMerge).
+        v_continue: bool,
     },
     Sdt,
 }
@@ -120,6 +143,10 @@ pub struct Document {
     /// được giữ nguyên byte khi save.
     pub body_inner_range: (usize, usize),
     pub original_xml: Vec<u8>,
+    /// rel_id -> target trong document.xml.rels (điền sau khi parse).
+    pub rels: std::collections::HashMap<String, String>,
+    /// id comment -> "tác giả: nội dung".
+    pub comments: std::collections::HashMap<String, String>,
     /// Byte ranges của paragraph bị xóa qua save (text editing). Khi
     /// rebuild XML, mọi range trong đây sẽ bị SKIP (không copy byte gốc).
     /// Field này tạm thời, được set trong apply_buffer_to_document.
@@ -140,21 +167,10 @@ pub enum InsertPosition {
 impl Paragraph {
     /// List item: numbering inline hoặc theo style "List*".
     pub fn is_list(&self) -> bool {
-        self.num_id.is_some()
-            || self.num_ilvl.is_some()
-            || self.para_style.as_deref().is_some_and(|s| s.starts_with("List"))
-    }
-}
-
-impl ParaContext {
-    /// True nếu context là TableCell với is_first_in_cell=true.
-    pub fn is_first_in_cell_field(&self) -> bool {
-        matches!(
-            self,
-            ParaContext::TableCell {
-                is_first_in_cell: true,
-                ..
-            }
-        )
+        // numId=0 là Word tắt đánh số cho đoạn này.
+        self.num_id != Some(0)
+            && (self.num_id.is_some()
+                || self.num_ilvl.is_some()
+                || self.para_style.as_deref().is_some_and(|s| s.starts_with("List")))
     }
 }

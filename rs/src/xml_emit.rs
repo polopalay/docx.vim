@@ -138,6 +138,16 @@ fn patch_rpr(rpr: &str, old: &RunStyle, new: &RunStyle) -> String {
     if old.highlight != new.highlight {
         set("highlight", new.highlight.as_ref().map(|v| format!("<w:highlight w:val=\"{}\"/>", xml_escape_attr(v))));
     }
+    if old.underline != new.underline {
+        set("u", new.underline.as_ref().map(|v| format!("<w:u w:val=\"{}\"/>", xml_escape_attr(v))));
+    }
+    if old.strike != new.strike {
+        set("strike", new.strike.then(|| "<w:strike/>".to_string()));
+        set("dstrike", None);
+    }
+    if old.vert != new.vert {
+        set("vertAlign", new.vert.as_ref().map(|v| format!("<w:vertAlign w:val=\"{}\"/>", xml_escape_attr(v))));
+    }
     s
 }
 
@@ -160,6 +170,7 @@ pub fn serialize_text(text: &str) -> String {
     for c in text.chars() {
         let tag = match c {
             '\t' => "<w:tab/>",
+            '\u{2011}' => "<w:noBreakHyphen/>",
             '\u{2028}' => "<w:br/>",
             '\u{000C}' => "<w:br w:type=\"page\"/>",
             '\u{000B}' => "<w:br w:type=\"column\"/>",
@@ -196,6 +207,10 @@ fn patch_run_text(run: &str, new_text: &str) -> String {
             }
             "tab" => "\t".to_string(),
             "br" => parser::break_char(xml).to_string(),
+            "sym" | "noBreakHyphen" => match Reader::from_str(xml).read_event() {
+                Ok(Event::Empty(e) | Event::Start(e)) => parser::atom_char(&e).into_iter().collect(),
+                _ => continue,
+            },
             _ => continue,
         };
         atoms.push((a, b, text.chars().collect()));
@@ -276,7 +291,8 @@ pub fn emit_paragraph(p: &Paragraph, original_xml: &[u8]) -> String {
         if run.text != o.text && !run.is_drawing {
             xml = patch_run_text(&xml, &run.text);
         }
-        if run.style != o.style {
+        // công thức (<m:oMath>) không nhận <w:rPr>
+        if run.style != o.style && !xml.starts_with("<m:") {
             xml = expand(&xml);
             let old_rpr = children(&xml).into_iter().find(|k| k.0 == "rPr");
             let rpr = old_rpr.as_ref().map(|k| xml[k.1..k.2].to_string()).unwrap_or_else(|| "<w:rPr></w:rPr>".into());

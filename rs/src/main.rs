@@ -8,11 +8,14 @@
 //! paragraph nào identical -> giữ nguyên byte; paragraph nào khác -> rebuild
 //! XML mới chỉ cho paragraph đó.
 
+mod changes;
 mod error;
+mod layout;
 mod model;
 mod numbering;
 mod parser;
 mod render;
+mod rows;
 mod save;
 mod xml_emit;
 mod zip_io;
@@ -27,6 +30,13 @@ fn main() -> ExitCode {
         eprintln!("Usage: docx <command> [args...]");
         eprintln!("Commands: open, save, setstyle");
         return ExitCode::from(1);
+    }
+    // header/footer: chỉ các lệnh sửa nội dung được đổi sang part khác; lệnh
+    // trên cả gói (media, đính kèm...) luôn nhìn document.xml.
+    const PART_COMMANDS: &[&str] =
+        &["open", "save", "setstyle", "listadd", "listdel", "listexit", "extract", "changes", "rowadd", "rowdel"];
+    if !PART_COMMANDS.contains(&args[1].as_str()) {
+        env::remove_var("DOCX_PART");
     }
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -82,6 +92,40 @@ fn dispatch(args: &[String]) -> AppResult<()> {
             let path = require_arg(args, 2, "docx_file")?;
             let para_id = require_arg(args, 3, "para_id")?;
             cmd_listdel(path, para_id)
+        }
+        "parts" => cmd_parts(require_arg(args, 2, "docx_file")?),
+        "updatefields" => {
+            let path = require_arg(args, 2, "docx_file")?;
+            cmd_updatefields(path, require_arg(args, 3, "on|off")? == "on")
+        }
+        "changes" => {
+            let path = require_arg(args, 2, "docx_file")?;
+            let accept = match require_arg(args, 3, "accept|reject")? {
+                "accept" => true,
+                "reject" => false,
+                other => return Err(AppError(format!("accept or reject, not {other}"))),
+            };
+            let mut archive = zip_io::open_archive(path)?;
+            let xml = String::from_utf8(zip_io::read_entry(&mut archive, "word/document.xml")?)
+                .map_err(|e| AppError(e.to_string()))?;
+            let (new_xml, count) = changes::resolve(&xml, accept)?;
+            if count == 0 {
+                return Err(AppError("No tracked changes".to_string()));
+            }
+            let new_bytes =
+                zip_io::write_replacing_entries(&mut archive, &[("word/document.xml", new_xml.into_bytes())])?;
+            zip_io::atomic_write(path, &new_bytes)?;
+            emit_open_output(path)
+        }
+        "rowadd" => {
+            let path = require_arg(args, 2, "docx_file")?;
+            let para_id = require_arg(args, 3, "para_id")?;
+            let above = args.get(4).is_some_and(|s| s == "above");
+            cmd_row(path, para_id, |xml, at| rows::add(xml, at, above))
+        }
+        "rowdel" => {
+            let path = require_arg(args, 2, "docx_file")?;
+            cmd_row(path, require_arg(args, 3, "para_id")?, rows::delete)
         }
         "listexit" => {
             let path = require_arg(args, 2, "docx_file")?;
@@ -330,13 +374,13 @@ fn emit_open_output(path: &str) -> AppResult<()> {
     let r = render::render(&doc, &numbering);
     println!("{}", r.text);
     println!("@@STYLE@@");
-    for (line, cs, ce, bold, italic, size_pt, color, font, highlight) in &r.style_meta {
+    for (line, cs, ce, bold, italic, size_pt, color, font, highlight, flags) in &r.style_meta {
         let size_str = size_pt.map(|s| format!("{s}")).unwrap_or_else(|| "-".to_string());
         let color_str = color.as_deref().unwrap_or("-");
         let font_str = font.as_deref().unwrap_or("-");
         let hl_str = highlight.as_deref().unwrap_or("-");
         println!(
-            "{line}\t{cs}\t{ce}\t{b}\t{i}\t{size_str}\t{color_str}\t{font_str}\t{hl_str}",
+            "{line}\t{cs}\t{ce}\t{b}\t{i}\t{size_str}\t{color_str}\t{font_str}\t{hl_str}\t{flags}",
             b = *bold as u8,
             i = *italic as u8,
         );
@@ -357,11 +401,34 @@ fn emit_open_output(path: &str) -> AppResult<()> {
         println!("{line}\t{col}\t{cs}\t{ce}\t{pid}");
     }
     println!("@@CELLMAPEND@@");
+    let parts = layout_parts(&mut archive, &doc);
+    let (pages, missing_fonts) = render::page_breaks(&doc, &r, &parts);
     println!("@@PAGEBREAK@@");
-    for (line, page, estimated) in render::page_breaks(&doc, &r.para_map) {
+    for (line, page, estimated) in pages {
         println!("{line}\t{page}\t{}", estimated as u8);
     }
     println!("@@PAGEBREAKEND@@");
+    println!("@@LINKS@@");
+    for (line, cs, ce, target) in render::links(&doc, &r) {
+        println!("{line}\t{cs}\t{ce}\t{target}");
+    }
+    println!("@@LINKSEND@@");
+    println!("@@SHADE@@");
+    for (line, cs, ce, hex) in &r.shades {
+        println!("{line}\t{cs}\t{ce}\t{hex}");
+    }
+    println!("@@SHADEEND@@");
+    println!("@@NOTES@@");
+    if tracking_on(&parts.settings) {
+        println!("1\ttrack\tTrack Changes is ON in this file: edits made here are NOT recorded");
+    }
+    if !missing_fonts.is_empty() {
+        println!("1\tfonts\tPage numbers are approximate: missing font {}", missing_fonts.join(", "));
+    }
+    for (line, kind, text) in render::notes(&doc, &r) {
+        println!("{line}\t{kind}\t{text}");
+    }
+    println!("@@NOTESEND@@");
     Ok(())
 }
 
@@ -421,9 +488,17 @@ fn cmd_listdel(path: &str, para_id: &str) -> AppResult<()> {
         let after = &xml[target.byte_range.1..];
         let alone = String::from_utf8_lossy(before).trim_end().ends_with("</w:tcPr>")
             || String::from_utf8_lossy(before).trim_end().ends_with("<w:tc>");
-        if alone && String::from_utf8_lossy(after).trim_start().starts_with("</w:tc>") {
+        let ends_cell = String::from_utf8_lossy(after).trim_start().starts_with("</w:tc>");
+        if ends_cell && String::from_utf8_lossy(before).trim_end().ends_with("</w:tbl>") {
+            return Err(AppError("Cannot delete the line after a nested table".to_string()));
+        }
+        if alone && ends_cell {
             return Err(AppError(format!("Cannot delete the only paragraph of cell ({row_idx},{col_idx})")));
         }
+    }
+
+    if doc.paragraphs.len() == 1 {
+        return Err(AppError("Cannot delete the only paragraph".to_string()));
     }
 
     // Xoá đoạn byte_range của paragraph khỏi XML gốc.
@@ -1039,6 +1114,9 @@ fn cmd_insertimage(path: &str, para_id: &str, media_entry: &str, width_cm: &str)
         byte_range: None,
         media_name: None,
         drawing_xml: Some(drawing),
+        label: None,
+        link: None,
+        inserted: false,
     });
     p.dirty = true;
 
@@ -1092,6 +1170,9 @@ fn cmd_insertfile(path: &str, para_id: &str, file_name: &str) -> AppResult<()> {
         byte_range: None,
         media_name: None,
         drawing_xml: None,
+        label: None,
+        link: None,
+        inserted: false,
     });
     p.dirty = true;
 
@@ -1442,6 +1523,9 @@ fn cmd_insertole(path: &str, para_id: &str, embed_entry: &str) -> AppResult<()> 
         byte_range: None,
         media_name: None,
         drawing_xml: Some(ole_xml),
+        label: None,
+        link: None,
+        inserted: false,
     });
     p.dirty = true;
 
@@ -1763,23 +1847,23 @@ fn cmd_deletefile(path: &str, entry: &str) -> AppResult<()> {
     let base = full_entry.rsplit('/').next().unwrap_or(&full_entry).to_string();
     let target_rel = full_entry.strip_prefix("word/").unwrap_or(&full_entry).to_string();
 
-    // 1. Kiểm tra relationship: có rel nào trỏ tới file này không?
-    let rels_bytes = zip_io::read_entry(&mut archive, "word/_rels/document.xml.rels")
-        .unwrap_or_default();
-    let referenced_by_rel = if rels_bytes.is_empty() {
-        false
-    } else {
-        parse_rels(&rels_bytes)
+    // 1. Kiểm tra relationship của MỌI part (body, header, footer...).
+    let names: Vec<String> = zip_io::list_entries(&mut archive).into_iter().map(|e| e.0).collect();
+    let mut referenced_by_rel = false;
+    for name in names.iter().filter(|n| n.ends_with(".rels")) {
+        referenced_by_rel |= parse_rels(&zip_io::read_entry(&mut archive, name)?)
             .values()
-            .any(|t| t == &target_rel || t.ends_with(&target_rel) || t.ends_with(&base))
-    };
+            .any(|t| t == &target_rel || t.ends_with(&target_rel) || t.ends_with(&base));
+    }
 
     // 2. Kiểm tra marker [📎 base] trong document.xml (text đính kèm do
     //    :DocxInsertFile chèn). Chỉ match dạng marker có emoji 📎 + tên để
     //    tránh false-positive khi tên file tình cờ là chuỗi con ở chỗ khác.
-    let doc_xml = zip_io::read_entry(&mut archive, "word/document.xml")?;
-    let doc_str = String::from_utf8_lossy(&doc_xml);
-    let referenced_by_marker = doc_str.contains(&format!("\u{1F4CE} {base}"));
+    let marker = format!("\u{1F4CE} {base}");
+    let mut referenced_by_marker = false;
+    for name in names.iter().filter(|n| n.starts_with("word/") && n.ends_with(".xml")) {
+        referenced_by_marker |= String::from_utf8_lossy(&zip_io::read_entry(&mut archive, name)?).contains(&marker);
+    }
 
     if referenced_by_rel || referenced_by_marker {
         return Err(AppError(format!(
@@ -1865,11 +1949,15 @@ fn resolve_media_names<R: std::io::Read + std::io::Seek>(
     doc: &mut model::Document,
     archive: &mut zip::ZipArchive<R>,
 ) {
+    if let Ok(xml) = zip_io::read_entry(archive, "word/comments.xml") {
+        doc.comments = parse_comments(&String::from_utf8_lossy(&xml));
+    }
     let rels_xml = match zip_io::read_entry(archive, "word/_rels/document.xml.rels") {
         Ok(x) => x,
         Err(_) => return,
     };
     let rel_map = parse_rels(&rels_xml);
+    doc.rels = rel_map.clone();
     for p in doc.paragraphs.iter_mut() {
         for run in p.runs.iter_mut() {
             if !run.is_drawing {
@@ -1885,6 +1973,145 @@ fn resolve_media_names<R: std::io::Read + std::io::Seek>(
             }
         }
     }
+}
+
+/// Sửa dòng bảng chứa paragraph `para_id`.
+fn cmd_row(path: &str, para_id: &str, edit: impl Fn(&str, usize) -> AppResult<String>) -> AppResult<()> {
+    let mut archive = zip_io::open_archive(path)?;
+    let xml = String::from_utf8(zip_io::read_entry(&mut archive, "word/document.xml")?)
+        .map_err(|e| AppError(e.to_string()))?;
+    let doc = parser::parse_document(xml.as_bytes())?;
+    let target = doc
+        .paragraphs
+        .iter()
+        .find(|p| p.id == para_id)
+        .ok_or_else(|| AppError(format!("Paragraph not found: {para_id}")))?;
+    let new_xml = edit(&xml, target.byte_range.0)?;
+    parser::parse_document(new_xml.as_bytes())?; // không ghi XML hỏng
+    let new_bytes = zip_io::write_replacing_entries(&mut archive, &[("word/document.xml", new_xml.into_bytes())])?;
+    zip_io::atomic_write(path, &new_bytes)?;
+    emit_open_output(path)
+}
+
+/// File đang bật Track Changes? (chỉnh sửa từ plugin không được ghi vết)
+fn tracking_on(settings: &[u8]) -> bool {
+    let xml = String::from_utf8_lossy(settings);
+    xml.split("<w:trackRevisions").skip(1).any(|rest| {
+        let tag = rest.split('>').next().unwrap_or("");
+        (tag.is_empty() || tag.starts_with([' ', '/']))
+            && !["\"0\"", "\"false\"", "\"off\""].iter().any(|off| tag.contains(off))
+    })
+}
+
+/// Các phần của gói cần cho dàn trang.
+fn layout_parts<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    doc: &model::Document,
+) -> layout::Parts {
+    let mut read = |name: &str| zip_io::read_entry(archive, name).unwrap_or_default();
+    let mut parts = layout::Parts {
+        styles: read("word/styles.xml"),
+        numbering: read("word/numbering.xml"),
+        theme: read("word/theme/theme1.xml"),
+        settings: read("word/settings.xml"),
+        ..Default::default()
+    };
+    for (id, target) in &doc.rels {
+        let file = target.trim_start_matches("/word/");
+        if file.starts_with("header") || file.starts_with("footer") {
+            parts.headers.insert(id.clone(), read(&format!("word/{file}")));
+        }
+    }
+    parts
+}
+
+/// word/comments.xml -> id => "tác giả: nội dung" (1 dòng).
+fn parse_comments(xml: &str) -> std::collections::HashMap<String, String> {
+    xml.split("<w:comment ")
+        .skip(1)
+        .filter_map(|c| {
+            let attr = |name: &str| c.split(&format!("{name}=\"")).nth(1)?.split('"').next();
+            let body = c.split("</w:comment>").next()?;
+            let text: String = body
+                .split("<w:t")
+                .skip(1)
+                .filter(|s| s.starts_with(['>', ' ']))
+                .filter_map(|s| s.split_once('>')?.1.split("</w:t>").next())
+                .collect::<Vec<_>>()
+                .join("")
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
+            Some((attr("w:id")?.to_string(), format!("{}: {text}", attr("w:author").unwrap_or("?"))))
+        })
+        .collect()
+}
+
+/// Liệt kê header/footer: "word/header1.xml<TAB>section/loại<TAB>chữ".
+fn cmd_parts(path: &str) -> AppResult<()> {
+    let mut archive = zip_io::open_archive(path)?;
+    let body = zip_io::read_entry(&mut archive, "word/document.xml")?;
+    let body = String::from_utf8_lossy(&body);
+    let rels = parse_rels(&zip_io::read_entry(&mut archive, "word/_rels/document.xml.rels")?);
+    let mut uses: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (n, section) in body.split("</w:sectPr>").enumerate() {
+        for kind in ["header", "footer"] {
+            for r in section.split(&format!("<w:{kind}Reference ")).skip(1) {
+                let tag = r.split('>').next().unwrap_or("");
+                let attr = |name: &str| tag.split(&format!("{name}=\"")).nth(1)?.split('"').next();
+                if let Some(target) = attr("r:id").and_then(|id| rels.get(id)) {
+                    let label = format!("section {} {}", n + 1, attr("w:type").unwrap_or("default"));
+                    uses.entry(format!("word/{}", target.trim_start_matches("/word/"))).or_default().push(label);
+                }
+            }
+        }
+    }
+    for (part, labels) in uses {
+        let Ok(xml) = zip_io::read_entry(&mut archive, &part) else { continue };
+        let doc = parser::parse_document(&xml)?;
+        let text: Vec<String> = doc
+            .paragraphs
+            .iter()
+            .map(|p| p.runs.iter().map(|r| r.text.replace('\t', " ")).collect::<String>())
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        println!("{part}\t{}\t{}", labels.join(", "), text.join(" / "));
+    }
+    Ok(())
+}
+
+/// Bật/tắt "cập nhật field khi mở" (mục lục, số trang...) trong settings.xml.
+fn cmd_updatefields(path: &str, on: bool) -> AppResult<()> {
+    // các element đứng SAU updateFields theo thứ tự schema CT_Settings
+    const AFTER: &[&str] = &[
+        "hdrShapeDefaults", "footnotePr", "endnotePr", "compat", "docVars", "rsids", "mathPr",
+        "attachedSchema", "themeFontLang", "clrSchemeMapping", "doNotIncludeSubdocsInStats",
+        "doNotAutoCompressPictures", "forceUpgrade", "captions", "readModeInkLockDown",
+        "smartTagType", "schemaLibrary", "shapeDefaults", "doNotEmbedSmartTags", "decimalSymbol",
+        "listSeparator", "docId", "chartTrackingRefBased",
+    ];
+    let mut archive = zip_io::open_archive(path)?;
+    let raw = zip_io::read_entry(&mut archive, "word/settings.xml")
+        .map_err(|_| AppError("This document has no word/settings.xml".to_string()))?;
+    let mut xml = String::from_utf8(raw).map_err(|e| AppError(e.to_string()))?;
+    let root = xml.find("<w:settings").ok_or_else(|| AppError("Unexpected settings.xml".to_string()))?;
+    let kids = xml_emit::children(&xml[root..]);
+    if let Some((_, a, b)) = kids.iter().find(|k| k.0 == "updateFields") {
+        xml.replace_range(root + a..root + b, "");
+    }
+    if on {
+        let kids = xml_emit::children(&xml[root..]);
+        let at = kids
+            .iter()
+            .find(|k| AFTER.contains(&k.0.as_str()))
+            .map(|k| root + k.1)
+            .or_else(|| xml.rfind("</w:settings>"))
+            .ok_or_else(|| AppError("Unexpected settings.xml".to_string()))?;
+        xml.insert_str(at, "<w:updateFields w:val=\"true\"/>");
+    }
+    let new_bytes = zip_io::write_replacing_entries(&mut archive, &[("word/settings.xml", xml.into_bytes())])?;
+    zip_io::atomic_write(path, &new_bytes)
 }
 
 /// Parse document.xml.rels — XML đơn giản dạng:
@@ -1958,6 +2185,19 @@ fn apply_style_attr(p: &mut model::Paragraph, attr: &str, value: &str) -> AppRes
         "togglebold" => {
             let on = p.runs.is_empty() || p.runs.iter().any(|r| !r.style.bold);
             set_runs(p, |s| s.bold = on);
+        }
+        "toggleunderline" => {
+            let on = p.runs.is_empty() || p.runs.iter().any(|r| r.style.underline.is_none());
+            set_runs(p, |s| s.underline = on.then(|| "single".to_string()));
+        }
+        "togglestrike" => {
+            let on = p.runs.is_empty() || p.runs.iter().any(|r| !r.style.strike);
+            set_runs(p, |s| s.strike = on);
+        }
+        "togglesuper" | "togglesub" => {
+            let v = if attr == "togglesuper" { "superscript" } else { "subscript" };
+            let on = p.runs.is_empty() || p.runs.iter().any(|r| r.style.vert.as_deref() != Some(v));
+            set_runs(p, |s| s.vert = on.then(|| v.to_string()));
         }
         "toggleitalic" => {
             let on = p.runs.is_empty() || p.runs.iter().any(|r| !r.style.italic);

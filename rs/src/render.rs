@@ -19,20 +19,76 @@ use std::collections::HashMap;
 /// được từ rels) -> "[IMAGE: ten_file.png]"; nếu không -> "[IMAGE]"
 /// (fallback an toàn khi rels không đọc được hoặc rel_id không match).
 pub fn image_placeholder(run: &Run) -> String {
-    match &run.media_name {
-        Some(name) => format!("[IMAGE: {name}]"),
-        None => "[IMAGE]".to_string(),
+    match (&run.media_name, &run.label) {
+        (Some(name), Some(label)) => format!("[IMAGE: {name}] {label}"),
+        (Some(name), None) => format!("[IMAGE: {name}]"),
+        (None, Some(label)) => label.clone(),
+        (None, None) => "[IMAGE]".to_string(),
     }
+}
+
+type StyleMeta = Vec<(
+    usize, usize, usize, bool, bool,
+    Option<f32>, Option<String>, Option<String>, Option<String>, String,
+)>;
+
+/// Metadata theo vùng ký tự, gom trong lúc render.
+#[derive(Default)]
+struct Marks {
+    style: StyleMeta,
+    /// (dòng, cstart, cend, đích link thô của run)
+    links: Vec<(usize, usize, usize, String)>,
+}
+
+/// Ghi style/link của 1 run vào vùng ký tự cstart..=cend (1-based).
+fn push_style(marks: &mut Marks, run: &Run, line: usize, cstart: usize, cend: usize) {
+    if let Some(link) = &run.link {
+        match marks.links.last_mut() {
+            Some(l) if l.0 == line && l.2 + 1 == cstart && &l.3 == link => l.2 = cend,
+            _ => marks.links.push((line, cstart, cend, link.clone())),
+        }
+    }
+    if run.style.is_default() && !run.inserted {
+        return;
+    }
+    // chữ chèn thêm (track changes) tô xanh lá
+    let color = if run.inserted { Some("008000".to_string()) } else { run.style.color_hex.clone() };
+    // cờ: u = gạch chân, s = gạch ngang, ^ = chỉ số trên, v = chỉ số dưới
+    let mut flags = String::new();
+    if run.style.underline.is_some() {
+        flags.push('u');
+    }
+    if run.style.strike {
+        flags.push('s');
+    }
+    match run.style.vert.as_deref() {
+        Some("superscript") => flags.push('^'),
+        Some("subscript") => flags.push('v'),
+        _ => {}
+    }
+    if flags.is_empty() {
+        flags.push('-');
+    }
+    marks.style.push((
+        line, cstart, cend,
+        run.style.bold, run.style.italic,
+        run.style.size_half_pt.map(|h| h as f32 / 2.0),
+        color,
+        run.style.font_name.clone(),
+        run.style.highlight.clone(),
+        flags,
+    ));
 }
 
 pub struct Rendered {
     pub text: String,
     /// (buffer_line, char_start, char_end, bold, italic, size_pt,
     ///  color_hex, font_name, highlight)
-    pub style_meta: Vec<(
-        usize, usize, usize, bool, bool,
-        Option<f32>, Option<String>, Option<String>, Option<String>,
-    )>,
+    pub style_meta: StyleMeta,
+    /// (dòng, cstart, cend, màu nền ô)
+    pub shades: Vec<(usize, usize, usize, String)>,
+    /// (dòng, cstart, cend, đích link thô)
+    pub link_spans: Vec<(usize, usize, usize, String)>,
     /// (buffer_line, para_id) — map dòng buffer chính với paragraph_id
     /// chính (cho non-table và col 0 của table).
     pub para_map: Vec<(usize, String)>,
@@ -45,57 +101,126 @@ pub struct Rendered {
     pub cell_map: Vec<(usize, u32, usize, usize, String)>,
 }
 
-/// Dòng buffer nào mở đầu trang mới: (line, số trang, là ước lượng?).
-/// Ngắt chủ động (\f, pageBreakBefore, section break) luôn đúng. Ngắt tự
-/// động lấy từ lastRenderedPageBreak của Word; file không có thì ước lượng.
-/// ponytail: ước lượng theo số ký tự, không phải layout engine; chỉnh CHAR_TW
-/// / PARA_GAP_TW nếu lệch.
-pub fn page_breaks(doc: &Document, para_map: &[(usize, String)]) -> Vec<(usize, u32, bool)> {
-    const CHAR_TW: f32 = 10.0; // twips mỗi ký tự trên mỗi point cỡ chữ
-    const PARA_GAP_TW: f32 = 120.0;
-    let xml = String::from_utf8_lossy(&doc.original_xml);
-    let num = |tag: &str, attr: &str, default: f32| -> f32 {
-        xml.rfind(tag)
-            .and_then(|a| {
-                let e = &xml[a..a + xml[a..].find('>')?];
-                let key = format!(" {attr}=\"");
-                let v = &e[e.find(&key)? + key.len()..];
-                v[..v.find('"')?].parse().ok()
-            })
-            .unwrap_or(default)
-    };
-    let width = num("<w:pgSz", "w:w", 11906.0) - num("<w:pgMar", "w:left", 1440.0) - num("<w:pgMar", "w:right", 1440.0);
-    let height = num("<w:pgSz", "w:h", 16838.0) - num("<w:pgMar", "w:top", 1440.0) - num("<w:pgMar", "w:bottom", 1440.0);
-    let has_rendered = xml.contains("<w:lastRenderedPageBreak");
-
-    let by_id: HashMap<&str, &Paragraph> = doc.paragraphs.iter().map(|p| (p.id.as_str(), p)).collect();
-    let mut out = Vec::new();
-    let mut page = 1u32;
-    let mut used = 0f32;
-    let mut pending = false;
-    for (line, pid) in para_map {
-        let Some(p) = by_id.get(pid.as_str()) else { continue };
-        let raw = String::from_utf8_lossy(&doc.original_xml[p.byte_range.0..p.byte_range.1]);
-        let text: String = p.runs.iter().map(|r| r.text.as_str()).collect();
-        let size = p.runs.iter().filter_map(|r| r.style.size_half_pt).max().unwrap_or(22) as f32 / 2.0;
-        let rows = (text.chars().count() as f32 * size * CHAR_TW / width.max(1.0)).ceil().max(1.0);
-        let h = rows * size * 24.0 + PARA_GAP_TW;
-
-        let explicit = pending
-            || text.starts_with('\u{000C}')
-            || raw.contains("<w:pageBreakBefore/>")
-            || raw.contains("<w:lastRenderedPageBreak");
-        let estimated = !explicit && !has_rendered && used + h > height;
-        if (explicit || estimated) && *line > 1 && used > 0.0 {
-            page += 1;
-            used = 0.0;
-            out.push((*line, page, estimated));
+/// Dòng buffer nào mở đầu trang mới: (line, số trang, là tính toán?). Vị trí
+/// do `layout` dàn trang; false = ngắt trang chủ động (chắc chắn đúng).
+/// Kèm danh sách font tài liệu cần mà máy không có (số trang kém chính xác).
+pub fn page_breaks(doc: &Document, r: &Rendered, parts: &crate::layout::Parts) -> (Vec<(usize, u32, bool)>, Vec<String>) {
+    let by_start: HashMap<usize, &str> = doc.paragraphs.iter().map(|p| (p.byte_range.0, p.id.as_str())).collect();
+    let line_of: HashMap<&str, usize> = r
+        .cell_map
+        .iter()
+        .map(|c| (c.4.as_str(), c.0))
+        .chain(r.para_map.iter().map(|(l, p)| (p.as_str(), *l)))
+        .collect();
+    let (breaks, missing) = crate::layout::paginate(&doc.original_xml, parts);
+    let mut out: Vec<(usize, u32, bool)> = Vec::new();
+    for b in breaks {
+        let Some(&line) = by_start.get(&b.para).and_then(|pid| line_of.get(pid)) else { continue };
+        // nhiều trang bắt đầu trong cùng 1 dòng buffer: giữ số cuối
+        match out.last_mut() {
+            Some(last) if last.0 >= line => *last = (last.0, b.page, !b.explicit),
+            _ => out.push((line, b.page, !b.explicit)),
         }
-        used += h;
-        pending = (text.contains('\u{000C}') && !text.starts_with('\u{000C}'))
-            || (raw.contains("<w:sectPr") && !raw.contains("w:val=\"continuous\""));
+    }
+    (out, missing)
+}
+
+/// Link theo vùng ký tự: (dòng, cstart, cend, đích). Đích là số dòng (link
+/// nội bộ: mục lục, tham chiếu chéo) hoặc URL http/https/mailto.
+pub fn links(doc: &Document, r: &Rendered) -> Vec<(usize, usize, usize, String)> {
+    let xml = String::from_utf8_lossy(&doc.original_xml);
+    // paragraph -> dòng buffer (kể cả ô không đứng đầu dòng bảng)
+    let line_of: HashMap<&str, usize> = r
+        .para_map
+        .iter()
+        .map(|(l, pid)| (pid.as_str(), *l))
+        .chain(r.cell_map.iter().map(|c| (c.4.as_str(), c.0)))
+        .collect();
+    // bookmark -> dòng của paragraph chứa nó (hoặc ngay sau nó)
+    let mut bookmarks: HashMap<&str, usize> = HashMap::new();
+    for (at, _) in xml.match_indices("<w:bookmarkStart ") {
+        let tag = &xml[at..at + xml[at..].find('>').unwrap_or(0)];
+        let Some(name) = tag.split(" w:name=\"").nth(1).and_then(|s| s.split('"').next()) else { continue };
+        let i = doc.paragraphs.partition_point(|p| p.byte_range.1 <= at);
+        if let Some(&line) = doc.paragraphs.get(i).and_then(|p| line_of.get(p.id.as_str())) {
+            bookmarks.insert(name, line);
+        }
+    }
+    r.link_spans
+        .iter()
+        .filter_map(|(line, cs, ce, raw)| {
+            let target = if let Some(name) = raw.strip_prefix('#') {
+                let to = *bookmarks.get(name)?;
+                (to != *line).then(|| to.to_string())?
+            } else {
+                let url = match raw.strip_prefix("rid:") {
+                    Some(id) => doc.rels.get(id)?.replace("&amp;", "&"),
+                    None => raw.clone(),
+                };
+                let url: String = url.chars().filter(|c| !c.is_control()).collect();
+                ["http://", "https://", "mailto:"].iter().any(|s| url.to_ascii_lowercase().starts_with(s)).then_some(url)?
+            };
+            Some((*line, *cs, *ce, target))
+        })
+        .collect()
+}
+
+/// Ghi chú theo dòng: (dòng, loại, chữ). "section": khổ giấy của section kết
+/// thúc ở dòng đó (chỉ khi có từ 2 section); "comment": nội dung comment.
+pub fn notes(doc: &Document, r: &Rendered) -> Vec<(usize, &'static str, String)> {
+    let by_id: HashMap<&str, &Paragraph> = doc.paragraphs.iter().map(|p| (p.id.as_str(), p)).collect();
+    let lines = r
+        .para_map
+        .iter()
+        .map(|(l, p)| (*l, p.as_str()))
+        .chain(r.cell_map.iter().map(|c| (c.0, c.4.as_str())));
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut sections = Vec::new();
+    for (line, pid) in lines {
+        let Some(p) = by_id.get(pid).filter(|_| seen.insert(pid)) else { continue };
+        let raw = String::from_utf8_lossy(&doc.original_xml[p.byte_range.0..p.byte_range.1]);
+        if let Some(at) = raw.find("<w:sectPr") {
+            sections.push((line, section_label(&raw[at..])));
+        }
+        for tag in ["<w:commentRangeStart ", "<w:commentReference "] {
+            for part in raw.split(tag).skip(1) {
+                let id = part.split("w:id=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("");
+                if let Some(text) = doc.comments.get(id) {
+                    let note = (line, "comment", text.clone());
+                    if !out.contains(&note) {
+                        out.push(note);
+                    }
+                }
+            }
+        }
+    }
+    // sectPr cuối cùng nằm trực tiếp trong body, sau mọi paragraph
+    let tail_from = doc.paragraphs.last().map_or(0, |p| p.byte_range.1);
+    let tail = String::from_utf8_lossy(&doc.original_xml[tail_from..]);
+    if let Some(at) = tail.find("<w:sectPr").filter(|_| !sections.is_empty()) {
+        sections.push((r.text.split('\n').count(), section_label(&tail[at..])));
+    }
+    for (n, (line, label)) in sections.into_iter().enumerate() {
+        out.push((line, "section", format!("End of section {}: {label}", n + 1)));
     }
     out
+}
+
+fn section_label(xml: &str) -> String {
+    let attr = |tag: &str, name: &str| {
+        let e = xml.split(tag).nth(1)?.split('>').next()?;
+        e.split(&format!(" {name}=\"")).nth(1)?.split('"').next().map(str::to_string)
+    };
+    let cm = |name| attr("<w:pgSz", name).and_then(|v| v.parse::<f32>().ok()).map(|v| v / 567.0);
+    let mut s = match (cm("w:w"), cm("w:h")) {
+        (Some(w), Some(h)) => format!("{w:.1}×{h:.1} cm {}", if w > h { "landscape" } else { "portrait" }),
+        _ => "default page".to_string(),
+    };
+    if let Some(n) = attr("<w:cols", "w:num").filter(|n| n != "1") {
+        s.push_str(&format!(", {n} columns"));
+    }
+    s
 }
 
 /// Render content của 1 cell (paragraph trong TableCell) ra string với
@@ -107,12 +232,14 @@ fn render_cell_content(
     cell_width: usize,
     buffer_line: usize,
     cell_start_char: usize,
-    style_meta: &mut Vec<(
-        usize, usize, usize, bool, bool,
-        Option<f32>, Option<String>, Option<String>, Option<String>,
-    )>,
+    start_col: usize,
+    marks: &mut Marks,
 ) -> String {
     let mut s = String::new();
+    // Đoạn thuộc bảng lồng: mỗi cấp thêm "┆ "
+    if let ParaContext::TableCell { table_depth, .. } = p.context {
+        s.push_str(&"┆ ".repeat(table_depth.saturating_sub(1) as usize));
+    }
     // Indent
     let indent_level = p
         .indent_twips
@@ -138,16 +265,7 @@ fn render_cell_content(
             let placeholder = image_placeholder(run);
             let cstart = cell_start_char + char_cursor;
             let cend = cstart + placeholder.chars().count() - 1;
-            if !run.style.is_default() {
-                let size_pt = run.style.size_half_pt.map(|h| h as f32 / 2.0);
-                style_meta.push((
-                    buffer_line, cstart, cend,
-                    run.style.bold, run.style.italic, size_pt,
-                    run.style.color_hex.clone(),
-                    run.style.font_name.clone(),
-                    run.style.highlight.clone(),
-                ));
-            }
+            push_style(marks, run, buffer_line, cstart, cend);
             s.push_str(&placeholder);
             char_cursor += placeholder.chars().count();
             continue;
@@ -156,24 +274,14 @@ fn render_cell_content(
         if run_len == 0 {
             continue;
         }
-        if !run.style.is_default() {
-            let cstart = cell_start_char + char_cursor;
-            let cend = cstart + run_len - 1;
-            let size_pt = run.style.size_half_pt.map(|h| h as f32 / 2.0);
-            style_meta.push((
-                buffer_line, cstart, cend,
-                run.style.bold, run.style.italic, size_pt,
-                run.style.color_hex.clone(),
-                run.style.font_name.clone(),
-                run.style.highlight.clone(),
-            ));
-        }
+        let cstart = cell_start_char + char_cursor;
+        let cend = cstart + run_len - 1;
+        push_style(marks, run, buffer_line, cstart, cend);
         s.push_str(&run.text);
         char_cursor += run_len;
     }
-    // Pad to cell_width
-    let actual_chars = char_cursor;
-    let pad = cell_width.saturating_sub(actual_chars);
+    // Pad to cell_width (theo độ rộng hiển thị; style_meta theo số ký tự)
+    let pad = cell_width.saturating_sub(end_column(start_col, &s) - start_col);
     for _ in 0..pad {
         s.push(' ');
     }
@@ -181,47 +289,118 @@ fn render_cell_content(
 }
 
 
-fn paragraph_text_length(p: &Paragraph) -> usize {
-    let mut total = 0usize;
-    for run in &p.runs {
-        if run.is_drawing {
-            total += image_placeholder(run).chars().count();
-        } else {
-            total += run.text.chars().count();
+/// Phải khớp `setlocal tabstop` trong plugin.
+const TABSTOP: usize = 8;
+
+/// Cột màn hình (0-based) sau khi Vim vẽ `s` bắt đầu từ cột `start`: tab nhảy
+/// tới tabstop, ^L/^K = 2, <200b> = 6, U+2028 = 1, CJK/emoji = 2, dấu tổ hợp (NFD) = 0.
+pub fn end_column(start: usize, s: &str) -> usize {
+    s.chars().fold(start, |col, c| {
+        col + match c {
+            '\t' => TABSTOP - col % TABSTOP,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' => 6,
+            _ => unicode_width::UnicodeWidthChar::width(c).unwrap_or(2),
         }
-    }
-    total
+    })
 }
 
-/// Build top border: ┌────┬────┬────┐
-fn build_table_top_border(widths: &[usize]) -> String {
-    build_border(widths, '┌', '┬', '┐')
+struct Cell {
+    paras: Vec<usize>,
+    /// Cột lưới [start, end)
+    start: usize,
+    end: usize,
+    v_continue: bool,
 }
-/// Build mid border: ├────┼────┼────┤
-fn build_table_mid_border(widths: &[usize]) -> String {
-    build_border(widths, '├', '┼', '┤')
+
+struct Row {
+    row_idx: u32,
+    cells: Vec<Cell>,
 }
-/// Build bottom border: └────┴────┴────┘
-fn build_table_bottom_border(widths: &[usize]) -> String {
-    build_border(widths, '└', '┴', '┘')
-}
-fn build_border(widths: &[usize], left: char, mid: char, right: char) -> String {
-    if widths.is_empty() {
-        // Fallback nếu chưa có col widths (shouldn't happen)
-        return format!("{left}{}{right}", "─".repeat(28));
-    }
-    let mut s = String::with_capacity(widths.iter().sum::<usize>() + widths.len() * 4);
-    s.push(left);
-    for (i, w) in widths.iter().enumerate() {
-        // Cell = "─" × (w + 2) cho padding 1 space mỗi bên
-        for _ in 0..(*w + 2) {
-            s.push('─');
+
+/// Chia 1 table thành dòng/ô và tính độ rộng từng cột lưới.
+fn table_layout(doc: &Document, ordinals: &[String], range: std::ops::Range<usize>) -> (Vec<Row>, Vec<usize>) {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut last_col = 0;
+    for i in range {
+        let ParaContext::TableCell { row_idx, col_idx, col_span, v_continue, is_first_in_row, is_first_in_cell, .. } =
+            doc.paragraphs[i].context
+        else {
+            continue;
+        };
+        let new_row = rows.last().is_none_or(|r| r.row_idx != row_idx || (is_first_in_row && is_first_in_cell));
+        if new_row {
+            rows.push(Row { row_idx, cells: Vec::new() });
         }
-        if i + 1 < widths.len() {
-            s.push(mid);
+        let cells = &mut rows.last_mut().unwrap().cells;
+        if new_row || col_idx != last_col {
+            let start = cells.last().map_or(0, |c| c.end);
+            let end = start + col_span.max(1) as usize;
+            cells.push(Cell { paras: Vec::new(), start, end, v_continue });
         }
+        last_col = col_idx;
+        cells.last_mut().unwrap().paras.push(i);
     }
-    s.push(right);
+    let count = rows.iter().filter_map(|r| r.cells.last()).map(|c| c.end).max().unwrap_or(1);
+    // Dòng thiếu cột (gridAfter...) -> ô cuối kéo hết bảng.
+    for c in rows.iter_mut().filter_map(|r| r.cells.last_mut()) {
+        c.end = count;
+    }
+    // Độ rộng tab phụ thuộc cột bắt đầu -> tính từng cột từ trái sang; mỗi ô
+    // được xét ở cột cuối cùng nó chiếm.
+    let mut widths: Vec<usize> = Vec::with_capacity(count);
+    let mut starts = vec![2]; // sau "│ "
+    for col in 0..count {
+        // Tối thiểu 4; không giới hạn trên (dòng dài thì scroll/wrap).
+        let mut w = 4;
+        for cell in rows.iter().flat_map(|r| &r.cells).filter(|c| c.end == col + 1) {
+            let from = starts[cell.start];
+            for &i in &cell.paras {
+                let text = render_cell_content(&doc.paragraphs[i], &ordinals[i], 0, 0, 0, from, &mut Marks::default());
+                w = w.max((end_column(from, &text) - from).saturating_sub(starts[col] - from));
+            }
+        }
+        widths.push(w);
+        starts.push(starts[col] + w + 3);
+    }
+    (rows, widths)
+}
+
+/// Viền giữa dòng `above` và `below` (None = mép bảng). Dòng viền giữa luôn
+/// bắt đầu bằng '├' vì save dựa vào đó để tách dòng.
+fn build_border(widths: &[usize], above: Option<&Row>, below: Option<&Row>) -> String {
+    let edge = |row: Option<&Row>, at: usize| row.is_some_and(|r| r.cells.iter().any(|c| c.end == at));
+    // đoạn viền để trống khi ô bên dưới nối tiếp ô gộp dọc
+    let open = |col: usize| {
+        above.is_some() && below.is_some_and(|r| r.cells.iter().any(|c| c.v_continue && c.start <= col && col < c.end))
+    };
+    let mut s = String::from(match (above, below) {
+        (None, _) => "┌",
+        (_, None) => "└",
+        _ => "├",
+    });
+    for (col, w) in widths.iter().enumerate() {
+        s.push_str(&if open(col) { " " } else { "─" }.repeat(w + 2));
+        let at = col + 1;
+        s.push(if at == widths.len() {
+            match (above, below) {
+                (None, _) => '┐',
+                (_, None) => '┘',
+                _ if open(col) => '│',
+                _ => '┤',
+            }
+        } else {
+            match (edge(above, at), edge(below, at)) {
+                (true, true) if open(col) && open(at) => '│',
+                (true, true) if open(col) => '├',
+                (true, true) if open(at) => '┤',
+                (true, true) => '┼',
+                (true, false) => '┴',
+                (false, true) => '┬',
+                (false, false) if open(col) => ' ',
+                (false, false) => '─',
+            }
+        });
+    }
     s
 }
 
@@ -230,12 +409,12 @@ pub fn render(
     numbering: &HashMap<(u32, u32), LvlTemplate>,
 ) -> Rendered {
     let mut out = String::new();
-    let mut style_meta = Vec::new();
+    let mut marks = Marks::default();
+    let mut shades = Vec::new();
     let mut para_map = Vec::new();
     let mut list_info: Vec<(usize, u32)> = Vec::new();
     let mut cell_map: Vec<(usize, u32, usize, usize, String)> = Vec::new();
     let mut buffer_line: usize = 1;
-    let mut in_table_depth: u32 = 0;
 
     // Pre-compute ordinal (số thứ tự + prefix template) cho mỗi list
     // paragraph. Dùng numbering.xml template (LvlTemplate.render) để emit
@@ -313,225 +492,83 @@ pub fn render(
         ordinals.push(prefix);
     }
 
-    // Pre-compute column widths cho mỗi table (table_start_idx -> Vec<col_width>).
-    // Mục đích: render table grid với cells thẳng cột.
-    // Cấu trúc: với mỗi paragraph TableCell, gom theo (table_start_idx, col_idx)
-    // tính max chars của text trong cell đó.
-    let mut table_col_widths: std::collections::HashMap<usize, Vec<usize>> =
-        std::collections::HashMap::new();
-    {
-        let mut current_table_start: Option<usize> = None;
-        for (i, p) in doc.paragraphs.iter().enumerate() {
-            match &p.context {
-                ParaContext::TableCell { col_idx, .. } => {
-                    let start = if let Some(s) = current_table_start {
-                        // Vẫn trong table cũ?
-                        let prev_is_table = i > 0
-                            && matches!(doc.paragraphs[i - 1].context, ParaContext::TableCell { .. });
-                        if prev_is_table { s } else { current_table_start = Some(i); i }
-                    } else {
-                        current_table_start = Some(i);
-                        i
-                    };
-                    let text_len = paragraph_text_length(p);
-                    let widths = table_col_widths.entry(start).or_insert_with(Vec::new);
-                    let ci = *col_idx as usize;
-                    while widths.len() <= ci {
-                        widths.push(0);
-                    }
-                    if text_len > widths[ci] {
-                        widths[ci] = text_len;
-                    }
-                }
-                _ => {
-                    current_table_start = None;
-                }
-            }
-        }
-        // Clamp width tối thiểu 4 chars/col (tránh col quá hẹp). Không
-        // clamp max — vì nếu text dài hơn cell width, render sẽ tràn ra
-        // ngoài và lệch border. User vẫn có thể scroll ngang trong Vim.
-        for widths in table_col_widths.values_mut() {
-            for w in widths.iter_mut() {
-                if *w < 4 {
-                    *w = 4;
-                }
-            }
-        }
-    }
-
-    // Track table_start_idx khi loop chính chạy
-    let mut current_table_start_for_render: Option<usize> = None;
-
-    // Walk paragraphs với "row batching": collect paragraphs cùng row Word
-    // (cùng row_idx, cùng table) vào batch, emit cả batch cùng lúc dưới
-    // dạng grid rows. Mỗi row Word = max(số paragraphs trong cell) dòng
-    // buffer; mỗi dòng buffer hiển thị các cells cùng row tại "slot N".
+    let in_table = |p: &Paragraph| matches!(p.context, ParaContext::TableCell { .. });
     let mut i: usize = 0;
     while i < doc.paragraphs.len() {
         let p = &doc.paragraphs[i];
-        let current_in_table = matches!(p.context, ParaContext::TableCell { .. });
-        let prev_in_table = i > 0
-            && matches!(doc.paragraphs[i - 1].context, ParaContext::TableCell { .. });
-
-        if !current_in_table {
-            // Non-table paragraph: emit như cũ.
-            // Trước đó nếu vừa ra khỏi table → emit bottom border
-            if prev_in_table {
-                let widths = current_table_start_for_render
-                    .and_then(|s| table_col_widths.get(&s))
-                    .cloned()
-                    .unwrap_or_default();
-                out.push_str(&build_table_bottom_border(&widths));
-                out.push('\n');
-                buffer_line += 1;
-                in_table_depth = 0;
-                current_table_start_for_render = None;
-            }
-            let is_list = p.is_list();
-            if is_list {
+        if !in_table(p) {
+            if p.is_list() {
                 list_info.push((buffer_line, p.num_ilvl.unwrap_or(0)));
             }
-            let ordinal = &ordinals[i];
-            render_paragraph(
-                p, ordinal, &mut out, &mut buffer_line, &mut style_meta, &mut para_map,
-            );
+            render_paragraph(p, &ordinals[i], &mut out, &mut buffer_line, &mut marks, &mut para_map);
             i += 1;
             continue;
         }
 
-        // Vào table mới
-        if !prev_in_table {
-            current_table_start_for_render = Some(i);
-            let widths = table_col_widths.get(&i).cloned().unwrap_or_default();
-            out.push_str(&build_table_top_border(&widths));
-            out.push('\n');
-            buffer_line += 1;
-            in_table_depth = 1;
-        }
-
-        // Collect paragraphs cùng row Word: walk tiếp cho đến khi
-        // is_first_in_row=true (của paragraph sau) hoặc out of table.
-        let current_row_idx = match &p.context {
-            ParaContext::TableCell { row_idx, .. } => *row_idx,
-            _ => 0,
+        let table_of = |p: &Paragraph| match p.context {
+            ParaContext::TableCell { table_id, .. } => Some(table_id),
+            _ => None,
         };
-        let mut row_paras: Vec<usize> = vec![i];
-        let mut j = i + 1;
-        while j < doc.paragraphs.len() {
-            match &doc.paragraphs[j].context {
-                ParaContext::TableCell { row_idx, is_first_in_row, .. } => {
-                    if *row_idx != current_row_idx || (*is_first_in_row && doc.paragraphs[j].context.is_first_in_cell_field()) {
-                        break;
-                    }
-                    row_paras.push(j);
-                    j += 1;
-                }
-                _ => break,
-            }
-        }
+        let end = i + doc.paragraphs[i..].iter().take_while(|q| table_of(q) == table_of(p)).count();
+        let (rows, widths) = table_layout(doc, &ordinals, i..end);
+        let start_col = |c: usize| 2 + widths[..c].iter().map(|w| w + 3).sum::<usize>();
 
-        // Emit ROW_SEPARATOR nếu không phải row đầu của table.
-        if current_row_idx > 0 {
-            let widths = current_table_start_for_render
-                .and_then(|s| table_col_widths.get(&s))
-                .cloned()
-                .unwrap_or_default();
-            out.push_str(&build_table_mid_border(&widths));
-            out.push('\n');
-            buffer_line += 1;
-        }
-
-        // Group row_paras theo col_idx → cells[col_idx] = Vec<paragraph_idx>
-        let mut cells_in_row: std::collections::BTreeMap<u32, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for &pi in &row_paras {
-            if let ParaContext::TableCell { col_idx, .. } = &doc.paragraphs[pi].context {
-                cells_in_row.entry(*col_idx).or_default().push(pi);
-            }
-        }
-        // Số dòng buffer cho row này = max paragraphs trong 1 cell.
-        let max_paras_in_cell = cells_in_row.values().map(|v| v.len()).max().unwrap_or(1);
-
-        let col_widths = current_table_start_for_render
-            .and_then(|s| table_col_widths.get(&s).cloned())
-            .unwrap_or_default();
-
-        for slot in 0..max_paras_in_cell {
-            // Build dòng buffer: với mỗi col (theo width order), nếu cell
-            // có paragraph ở slot N, render text của nó; còn lại empty.
-            let mut line_str = String::new();
-            line_str.push('│');
-            // Lưu para_id chính cho dòng này: dùng cell đầu tiên có
-            // paragraph ở slot N. Cũng track cell_map per col cho save.
-            let mut line_para_id: Option<String> = None;
-            for col in 0..col_widths.len() {
-                let cell_paras = cells_in_row.get(&(col as u32));
-                let para_idx = cell_paras.and_then(|v| v.get(slot)).copied();
-                let cell_width = col_widths[col];
-                // Vị trí char_start của cell text (1-based, sau '│ ').
-                // line_str trước khi push space: có `│` của col này. Sau
-                // push space, cell text bắt đầu.
-                line_str.push(' ');
-                let cell_text_start_char = line_str.chars().count() + 1; // 1-based
-                if let Some(pi) = para_idx {
-                    let p_cell = &doc.paragraphs[pi];
-                    if line_para_id.is_none() {
-                        line_para_id = Some(p_cell.id.clone());
-                    }
-                    let is_list_c = p_cell.is_list();
-                    if is_list_c {
-                        list_info.push((buffer_line, p_cell.num_ilvl.unwrap_or(0)));
-                    }
-                    let cell_content_with_styles = render_cell_content(
-                        p_cell, &ordinals[pi], cell_width,
-                        buffer_line, cell_text_start_char,
-                        &mut style_meta,
-                    );
-                    line_str.push_str(&cell_content_with_styles);
-                    // Track cell_map: vùng text của cell = [start, start+cell_width-1]
-                    let cell_text_end_char = cell_text_start_char + cell_width - 1;
-                    cell_map.push((
-                        buffer_line,
-                        col as u32,
-                        cell_text_start_char,
-                        cell_text_end_char,
-                        p_cell.id.clone(),
-                    ));
-                } else {
-                    for _ in 0..cell_width {
-                        line_str.push(' ');
-                    }
-                }
-                line_str.push(' ');
-                line_str.push('│');
-            }
-            out.push_str(&line_str);
-            out.push('\n');
-            if let Some(pid) = line_para_id {
-                para_map.push((buffer_line, pid));
-            }
-            buffer_line += 1;
-        }
-
-        // Advance i tới j (sau row hiện tại)
-        i = j;
-    }
-
-    // Emit bottom border nếu cuối file vẫn còn trong table
-    if in_table_depth > 0 {
-        let widths = current_table_start_for_render
-            .and_then(|s| table_col_widths.get(&s))
-            .cloned()
-            .unwrap_or_default();
-        out.push_str(&build_table_bottom_border(&widths));
+        out.push_str(&build_border(&widths, None, rows.first()));
         out.push('\n');
         buffer_line += 1;
+        for (r, row) in rows.iter().enumerate() {
+            if r > 0 && row.row_idx > 0 {
+                out.push_str(&build_border(&widths, rows.get(r - 1), Some(row)));
+                out.push('\n');
+                buffer_line += 1;
+            }
+            // Mỗi dòng Word = max(số paragraph trong 1 ô) dòng buffer.
+            let slots = row.cells.iter().map(|c| c.paras.len()).max().unwrap_or(1);
+            for slot in 0..slots {
+                let mut line_str = String::from("│");
+                // para_id chính của dòng = ô đầu tiên có paragraph ở slot này.
+                let mut line_para_id: Option<String> = None;
+                for (col, cell) in row.cells.iter().enumerate() {
+                    let cell_width = start_col(cell.end - 1) + widths[cell.end - 1] - start_col(cell.start);
+                    line_str.push(' ');
+                    let text_start = line_str.chars().count() + 1; // 1-based
+                    if let Some(&pi) = cell.paras.get(slot) {
+                        let p_cell = &doc.paragraphs[pi];
+                        line_para_id.get_or_insert_with(|| p_cell.id.clone());
+                        if p_cell.is_list() {
+                            list_info.push((buffer_line, p_cell.num_ilvl.unwrap_or(0)));
+                        }
+                        let content = render_cell_content(
+                            p_cell, &ordinals[pi], cell_width, buffer_line, text_start,
+                            start_col(cell.start), &mut marks,
+                        );
+                        line_str.push_str(&content);
+                        if let ParaContext::TableCell { fill: Some(fill), .. } = &p_cell.context {
+                            // tô cả khoảng đệm 2 bên
+                            let end = text_start + content.chars().count();
+                            shades.push((buffer_line, text_start - 1, end, fill.clone()));
+                        }
+                        // Vùng text của ô, tính theo ký tự; col = thứ tự ô trong dòng
+                        let text_end = text_start + content.chars().count().max(1) - 1;
+                        cell_map.push((buffer_line, col as u32, text_start, text_end, p_cell.id.clone()));
+                    } else {
+                        line_str.push_str(&" ".repeat(cell_width));
+                    }
+                    line_str.push_str(" │");
+                }
+                out.push_str(&line_str);
+                out.push('\n');
+                if let Some(pid) = line_para_id {
+                    para_map.push((buffer_line, pid));
+                }
+                buffer_line += 1;
+            }
+        }
+        out.push_str(&build_border(&widths, rows.last(), None));
+        out.push('\n');
+        buffer_line += 1;
+        i = end;
     }
-    // buffer_line/in_table_depth không còn được đọc sau điểm này — discard
-    // tường minh để tắt warning unused_assignments.
-    let _ = buffer_line;
-    let _ = in_table_depth;
 
     if out.ends_with('\n') {
         out.pop();
@@ -539,7 +576,9 @@ pub fn render(
 
     Rendered {
         text: out,
-        style_meta,
+        style_meta: marks.style,
+        link_spans: marks.links,
+        shades,
         para_map,
         list_info,
         cell_map,
@@ -552,10 +591,7 @@ fn render_paragraph(
     ordinal: &str,
     out: &mut String,
     buffer_line: &mut usize,
-    style_meta: &mut Vec<(
-        usize, usize, usize, bool, bool,
-        Option<f32>, Option<String>, Option<String>, Option<String>,
-    )>,
+    marks: &mut Marks,
     para_map: &mut Vec<(usize, String)>,
 ) {
     // Non-table paragraph: original render flow + alignment padding
@@ -642,16 +678,7 @@ fn render_paragraph(
             let cend = char_cursor + placeholder.chars().count();
             out.push_str(&placeholder);
             char_cursor += placeholder.chars().count();
-            if !run.style.is_default() {
-                let size_pt = run.style.size_half_pt.map(|h| h as f32 / 2.0);
-                style_meta.push((
-                    *buffer_line, cstart, cend,
-                    run.style.bold, run.style.italic, size_pt,
-                    run.style.color_hex.clone(),
-                    run.style.font_name.clone(),
-                    run.style.highlight.clone(),
-                ));
-            }
+            push_style(marks, run, *buffer_line, cstart, cend);
             continue;
         }
         let run_text = &run.text;
@@ -659,18 +686,9 @@ fn render_paragraph(
         if run_len == 0 {
             continue;
         }
-        if !run.style.is_default() {
-            let cstart = char_cursor + 1;
-            let cend = char_cursor + run_len;
-            let size_pt = run.style.size_half_pt.map(|h| h as f32 / 2.0);
-            style_meta.push((
-                *buffer_line, cstart, cend,
-                run.style.bold, run.style.italic, size_pt,
-                run.style.color_hex.clone(),
-                run.style.font_name.clone(),
-                run.style.highlight.clone(),
-            ));
-        }
+        let cstart = char_cursor + 1;
+        let cend = char_cursor + run_len;
+        push_style(marks, run, *buffer_line, cstart, cend);
         out.push_str(run_text);
         char_cursor += run_len;
     }

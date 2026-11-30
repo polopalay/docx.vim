@@ -13,7 +13,22 @@ pub fn open_archive(path: &str) -> AppResult<ZipArchive<File>> {
     Ok(ZipArchive::new(f)?)
 }
 
+/// Khi sửa header/footer (biến DOCX_PART = "word/header1.xml"), mọi lệnh
+/// làm việc trên part đó thay cho document.xml, kèm file rels của nó.
+pub fn part_name(name: &str) -> String {
+    let part = std::env::var("DOCX_PART").unwrap_or_default();
+    let file = part
+        .strip_prefix("word/")
+        .filter(|f| (f.starts_with("header") || f.starts_with("footer")) && f.ends_with(".xml") && !f.contains('/'));
+    match (name, file) {
+        ("word/document.xml", Some(_)) => part,
+        ("word/_rels/document.xml.rels", Some(f)) => format!("word/_rels/{f}.rels"),
+        _ => name.to_string(),
+    }
+}
+
 pub fn read_entry<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> AppResult<Vec<u8>> {
+    let name = &part_name(name);
     let mut entry = archive
         .by_name(name)
         .map_err(|e| AppError(format!("entry {name}: {e}")))?;
@@ -46,8 +61,10 @@ pub fn write_replacing_entries<R: Read + Seek>(
     let mut out = Cursor::new(Vec::new());
     {
         let mut writer = ZipWriter::new(&mut out);
+        let replacements: Vec<(String, &Vec<u8>)> =
+            replacements.iter().map(|(n, b)| (part_name(n), b)).collect();
         let replacement_names: std::collections::HashSet<&str> =
-            replacements.iter().map(|(n, _)| *n).collect();
+            replacements.iter().map(|(n, _)| n.as_str()).collect();
 
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
@@ -60,11 +77,11 @@ pub fn write_replacing_entries<R: Read + Seek>(
             writer.raw_copy_file(entry)?;
         }
 
-        for (name, bytes) in replacements {
+        for (name, bytes) in &replacements {
             let opts = FileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .unix_permissions(0o644);
-            writer.start_file(*name, opts)?;
+            writer.start_file(name.as_str(), opts)?;
             writer.write_all(bytes)?;
         }
         writer.finish()?;
@@ -72,12 +89,32 @@ pub fn write_replacing_entries<R: Read + Seek>(
     Ok(out.into_inner())
 }
 
-/// Atomic write: ghi vào file tạm rồi rename, tránh để file gốc bị corrupt
-/// nếu process bị kill giữa chừng.
+/// Ghi atomic (file tạm + rename) vào đúng file đích: đi theo symlink và giữ
+/// nguyên quyền của file cũ.
 pub fn atomic_write(path: &str, bytes: &[u8]) -> AppResult<()> {
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let old = std::fs::metadata(&target).ok();
+        #[cfg(unix)]
+        if old.is_some() {
+            // chưa ai khác đọc được trong lúc đang ghi
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        if let Some(m) = old {
+            f.set_permissions(m.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    })?;
     Ok(())
 }
 
@@ -94,8 +131,10 @@ pub fn write_with_changes<R: Read + Seek>(
     let mut out = Cursor::new(Vec::new());
     {
         let mut writer = ZipWriter::new(&mut out);
+        let replacements: Vec<(String, &Vec<u8>)> =
+            replacements.iter().map(|(n, b)| (part_name(n), b)).collect();
         let replacement_names: std::collections::HashSet<&str> =
-            replacements.iter().map(|(n, _)| *n).collect();
+            replacements.iter().map(|(n, _)| n.as_str()).collect();
         let removal_names: std::collections::HashSet<&str> = removals.iter().copied().collect();
 
         for i in 0..archive.len() {
@@ -107,11 +146,11 @@ pub fn write_with_changes<R: Read + Seek>(
             writer.raw_copy_file(entry)?;
         }
 
-        for (name, bytes) in replacements {
+        for (name, bytes) in &replacements {
             let opts = FileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .unix_permissions(0o644);
-            writer.start_file(*name, opts)?;
+            writer.start_file(name.as_str(), opts)?;
             writer.write_all(bytes)?;
         }
         writer.finish()?;

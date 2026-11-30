@@ -15,7 +15,7 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 * Open `.docx` files directly inside Vim or Neovim
 * Save changes back to the original document
 * Save updates the buffer in place (cursor and scroll position stay)
-* Page separators (`═` explicit/Word break, `┄ ~N` estimated); display only
+* Page separators computed by the plugin's own layout (`═` explicit break, `┄ ~N` computed); Word is not needed
 * Automatic first-time Rust build
 * Pure Rust backend
 * Automatic override of Vim's built-in `zip.vim` support for DOCX files
@@ -43,7 +43,7 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 
 * Preserve existing formatting
 * Toggle **Bold**
-* Toggle *Italic*
+* Toggle *Italic*, underline, strikethrough, superscript, subscript
 * Change font family
 * Change font size
 * Change font color
@@ -70,7 +70,7 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 
 * Preserve Word tables
 * Render tables using ASCII borders
-* Preserve merged cells
+* Merged cells (horizontal and vertical) are drawn merged; nested tables show inside their cell as `┆` lines
 * Preserve table formatting
 * Edit table content directly inside Vim
 
@@ -190,10 +190,11 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 | Insert File Attachment       | ✓      |
 | DOC Format                   | ✗      |
 | Image Editing                | ✗      |
-| Header Editing               | ✗      |
-| Footer Editing               | ✗      |
+| Header Editing               | ✓      |
+| Footer Editing               | ✓      |
 | Comment Editing              | ✗      |
-| Track Changes                | ✗      |
+| Record Track Changes         | ✗      |
+| Accept / Reject Changes      | ✓      |
 
 ---
 
@@ -206,6 +207,7 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 | `o`          | Insert a new paragraph below                         |
 | `O`          | Insert a new paragraph above                         |
 | `gx`         | Open embedded image, OLE object, or `[📎 name]` attachment marker at the cursor |
+| `<CR>` (Normal) | On a table-of-contents entry or cross-reference: jump to its target (`Ctrl-O` goes back); on a web/mail link (cursor on it), open it after confirmation; `gx` does the same for any link on a line without media |
 | `gx` (Visual) | Open every image / OLE object / attachment in the selected lines, in order |
 | `<CR>` (Insert mode, table cell) | Insert a new paragraph in the cell instead of a raw newline, to avoid breaking the table border |
 | CursorMoved  | Refresh formatting info on the statusline             |
@@ -221,12 +223,20 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 | `:DocxGoto`          | Jump to a paragraph                                 |
 | `:DocxBold`          | Toggle bold                                         |
 | `:DocxItalic`        | Toggle italic                                       |
+| `:DocxUnderline`     | Toggle underline                                    |
+| `:DocxStrike`        | Toggle strikethrough                                |
+| `:DocxSuper` / `:DocxSub` | Toggle superscript / subscript (shown on the statusline) |
 | `:DocxFont`          | Change font family                                  |
 | `:DocxSize`          | Change font size                                    |
 | `:DocxColor`         | Change font color                                   |
 | `:DocxHighlight`     | Change text highlight                               |
 | `:DocxAlign`         | Change paragraph alignment                          |
 | `:DocxIndent`        | Change paragraph indentation                        |
+| `:DocxHeader [name]` | List headers/footers, or open one (`header1`, `footer2`) in a split to read or edit; `:w` saves it |
+| `:DocxUpdateFields [on\|off]` | Ask Word to refresh the table of contents and other fields next time it opens the file |
+| `:DocxChanges accept\|reject` | Accept or reject all tracked changes (refused, with the reason, for table-cell changes, paragraph merges, and rejecting formatting changes) |
+| `:DocxRowAdd [above\|below]` | Insert an empty table row (same formatting) next to the row at the cursor; writes the file |
+| `:DocxRowDel`        | Delete the table row at the cursor (asks first); writes the file |
 | `:DocxListAdd`       | Insert a paragraph below                            |
 | `:DocxListAddBefore` | Insert a paragraph above                            |
 | `:DocxListDel`       | Delete the current paragraph                        |
@@ -245,14 +255,21 @@ No Microsoft Word, LibreOffice, WPS Office, Python, Java, or OpenXML SDK is requ
 
 ## Limitations
 
+* Whole lines moved unchanged (`dd` + `p`, `:m`) keep their formatting, links, images and footnotes; move and edit in two separate saves. Copied lines (`yy` + `p`) are plain new paragraphs
+* Use `:DocxRowAdd` / `:DocxRowDel` for table rows; adding/removing cells or columns is refused; so is deleting a paragraph that holds a section break
+* If the file changed on disk since it was loaded, saving is refused (`:e!` reloads, `:w!` overwrites)
+* Opening an attachment of an unfamiliar type asks for confirmation
 * Only `.docx` files are supported.
 * Images and embedded objects are preserved but cannot be edited.
-* Headers and footers are preserved but cannot be edited.
-* Comments are preserved but cannot be edited.
-* Track Changes is not supported.
+* Headers and footers are edited separately with `:DocxHeader`
+* Comments are shown on the statusline but cannot be edited.
+* Cell background colours and section ends (page size, orientation) are shown
+* New edits are not recorded as tracked changes (a warning is shown when the file has Track Changes on).
 * Extremely complex Word layouts may not render identically to Microsoft Word.
-* Automatic page breaks come from Word's cached pagination, otherwise they are estimated.
-* Soft line break, page break and column break show as `<2028>`, `^L`, `^K`; keep them to keep the break.
+* Page numbers come from a built-in layout simulation (fonts, styles, spacing, tables, images, headers). Expect to be off by a page or two on long documents; floating objects, text boxes and footnotes are ignored. Missing fonts make it less accurate (shown on the statusline); add font folders with the `DOCX_FONT_DIRS` environment variable
+* Soft line break (U+2028, shown as one character), page break `^L` and column break `^K`; keep them to keep the break.
+* Textboxes, formulas and tracked deletions show as read-only `[TEXTBOX: …]`, `[MATH: …]`, `[-…-]`; tracked insertions are green. Use `:DocxChanges` to accept or reject them all at once
+* Inserted symbols show as the closest Unicode character (`¤` if unknown) and stay intact unless you replace them
 * New lines cannot be typed inside a table (use `o`); the save is refused instead of dropping text.
 * Run `cargo test --release` in `rs/` for the round-trip checks.
 

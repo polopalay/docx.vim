@@ -24,6 +24,7 @@ pub fn apply_buffer_to_document(
     new_text: &str,
     numbering: &std::collections::HashMap<(u32, u32), crate::numbering::LvlTemplate>,
 ) -> AppResult<Vec<u8>> {
+    let original = doc;
     let mut doc = clone_doc(doc);
 
     let rendered = render::render(&doc, numbering);
@@ -66,7 +67,19 @@ pub fn apply_buffer_to_document(
 
     // Diff old_lines vs new_lines bằng LCS (longest common subsequence).
     // Output mapping: với mỗi index trong old, là (Keep(new_idx) | Delete).
-    let ops = diff_lcs(&old_lines, &new_lines);
+    let mut ops = diff_lcs(&old_lines, &new_lines);
+    let body_para = |line: usize| {
+        line_to_pid
+            .get(&line)
+            .and_then(|pid| original.paragraphs.iter().find(|p| &p.id == pid))
+            .filter(|p| !matches!(p.context, ParaContext::TableCell { .. }))
+    };
+    // dòng mới -> paragraph cũ được chuyển tới đó (giữ nguyên XML)
+    let moved: std::collections::HashMap<usize, String> =
+        find_moves(&mut ops, &old_lines, &new_lines, |i| body_para(i).is_some())
+            .into_iter()
+            .map(|(new_idx, old_idx)| (new_idx, line_to_pid[&old_idx].clone()))
+            .collect();
 
     // Phân tích ops thành 2 nhóm:
     // - Delete: paragraph_id bị xóa khỏi file.
@@ -103,30 +116,29 @@ pub fn apply_buffer_to_document(
     }
 
     // Build cells grouped by (table_id, row, col). table_id = số thứ tự
-    // table trong doc (bắt đầu từ 1, reset khi gặp non-TableCell).
+    // table trong doc (bắt đầu từ 1).
     use std::collections::BTreeMap;
     let mut cells_grouped: BTreeMap<(usize, u32, u32), Vec<String>> = BTreeMap::new();
     let mut pid_to_table: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     {
         let mut current_table_id: usize = 0;
-        let mut last_was_table = false;
+        let mut last_table = None;
         for p in &doc.paragraphs {
             match &p.context {
-                ParaContext::TableCell { row_idx, col_idx, .. } => {
-                    if !last_was_table {
+                ParaContext::TableCell { row_idx, col_idx, table_id, .. } => {
+                    // bảng không có paragraph nào không chiếm số thứ tự
+                    if last_table != Some(*table_id) {
                         current_table_id += 1;
                     }
-                    last_was_table = true;
+                    last_table = Some(*table_id);
                     cells_grouped
                         .entry((current_table_id, *row_idx, *col_idx))
                         .or_default()
                         .push(p.id.clone());
                     pid_to_table.insert(p.id.clone(), current_table_id);
                 }
-                _ => {
-                    last_was_table = false;
-                }
+                _ => {}
             }
         }
     }
@@ -161,6 +173,11 @@ pub fn apply_buffer_to_document(
                 return Err(shape_error());
             }
             for ((cells_in_row, old_row), new_row) in rows_in_table.values().zip(old_block).zip(new_block) {
+                // Thêm/bớt ô ('│') làm nội dung dồn sang cột khác.
+                let bars = |l: &str| l.matches('│').count();
+                if new_row.iter().any(|&n| old_row.iter().all(|&o| bars(old_lines[o]) != bars(new_lines[n]))) {
+                    return Err(AppError("NOT saved: adding/removing table cells is not supported".to_string()));
+                }
                 for (col, cell_pids) in cells_in_row {
                     let seg = |line: &str| {
                         line.split('│').nth(*col as usize + 1).map(|s| s.trim_matches(' ').to_string())
@@ -204,7 +221,20 @@ pub fn apply_buffer_to_document(
                         }
                         let cell_pid = &cell_pids[para_idx];
                         let Some(p) = doc.paragraphs.iter().find(|p| &p.id == cell_pid) else { continue };
-                        let content = strip_rendered_prefix(p, old_seg, new_seg);
+                        let mut content = strip_rendered_prefix(p, old_seg, new_seg);
+                        // Khoảng trắng đầu/cuối bị cắt theo viền ô: trả lại, nếu
+                        // không toàn bộ chữ dồn vào 1 run và mất định dạng.
+                        let own = display_text(p);
+                        if !content.is_empty() {
+                            let lead = &own[..own.len() - own.trim_start_matches(' ').len()];
+                            let tail = &own[own.trim_end_matches(' ').len()..];
+                            if !content.starts_with(' ') {
+                                content.insert_str(0, lead);
+                            }
+                            if !content.ends_with(' ') {
+                                content.push_str(tail);
+                            }
+                        }
                         edits.push((cell_pid.clone(), content, old_seg.clone()));
                     }
                 }
@@ -308,8 +338,15 @@ pub fn apply_buffer_to_document(
                 .and_then(|pid| doc.paragraphs.iter().find(|p| &p.id == pid))
                 .is_some_and(|p| !matches!(p.context, ParaContext::TableCell { .. }))
         };
-        let anchor_before = (0..new_idx).rev().find(|j| is_body(j));
-        let anchor_after = (new_idx + 1..new_lines.len()).find(|j| is_body(j));
+        // Không neo vượt qua bảng, kẻo đoạn nhảy sang phía bên kia bảng.
+        let no_table = |a: usize, b: usize| !new_lines[a..b].iter().any(|l| l.starts_with(['│', '┌', '└', '├']));
+        let mut anchor_before = (0..new_idx).rev().find(|j| is_body(j));
+        let mut anchor_after = (new_idx + 1..new_lines.len()).find(|j| is_body(j));
+        let near_before = anchor_before.filter(|&j| no_table(j, new_idx));
+        let near_after = anchor_after.filter(|&j| no_table(new_idx, j));
+        if near_before.is_some() || near_after.is_some() {
+            (anchor_before, anchor_after) = (near_before, near_after);
+        }
 
         // Helper: kiểm tra paragraph có phải list không
         let is_list_para = |line_idx: usize| -> bool {
@@ -375,7 +412,19 @@ pub fn apply_buffer_to_document(
             } else {
                 strip_rendered_prefix(p, old_line, new_line)
             };
+            let old_text = display_text(p);
             set_paragraph_text(p, &content)?;
+            // Sửa 2 phía của 1 ký hiệu cùng lúc sẽ biến nó thành chữ thường.
+            let symbols = |s: &str| s.chars().filter(|c| crate::parser::SYM_CHARS.contains(*c)).count();
+            let raw = &original.original_xml[p.byte_range.0..p.byte_range.1];
+            let count = |s: &str| s.matches("<w:sym ").count();
+            if symbols(&content) >= symbols(&old_text)
+                && count(&xml_emit::emit_paragraph(p, &original.original_xml)) < count(&String::from_utf8_lossy(raw))
+            {
+                return Err(AppError(format!(
+                    "NOT saved: {pid} edit would replace a symbol with plain text (edit one side of it, :w, then the other)"
+                )));
+            }
         }
     }
 
@@ -425,6 +474,14 @@ pub fn apply_buffer_to_document(
             // paragraph rỗng (user vô tình Enter thêm dòng rồi không gõ
             // gì hoặc đã backspace xong text). "Trống" ở đây = sau khi
             // strip list prefix (vd "• ", "1. ") chỉ còn whitespace.
+            if let Some(pid) = moved.get(_new_idx) {
+                if let Some(p) = original.paragraphs.iter().find(|p| &p.id == pid) {
+                    let bytes = &original.original_xml[p.byte_range.0..p.byte_range.1];
+                    let xml = String::from_utf8_lossy(bytes).into_owned();
+                    doc.pending_inserts.push((anchor_pid.clone(), *position, xml));
+                    continue;
+                }
+            }
             let is_list_anchor = anchor.is_list();
             if is_list_anchor {
                 let stripped = strip_list_prefix(text);
@@ -434,6 +491,48 @@ pub fn apply_buffer_to_document(
             }
             let xml = build_inherited_paragraph(anchor, text);
             doc.pending_inserts.push((anchor_pid.clone(), *position, xml));
+        }
+    }
+
+    // Đoạn bị xoá mà không phải "di chuyển nguyên dòng": đừng để mất ảnh,
+    // link, footnote... một cách âm thầm.
+    let moved_ids: std::collections::HashSet<&str> = moved.values().map(String::as_str).collect();
+    let typed: Vec<(usize, &str)> = inserts
+        .iter()
+        .filter(|i| !moved.contains_key(&i.0))
+        .map(|i| (i.0, i.3.as_str()))
+        .collect();
+    let marks: Vec<String> = original
+        .paragraphs
+        .iter()
+        .flat_map(|p| &p.runs)
+        .filter(|r| r.is_drawing)
+        .map(render::image_placeholder)
+        .collect();
+    if let Some((n, _)) = typed.iter().find(|(_, t)| marks.iter().any(|m| t.contains(m.as_str()))) {
+        return Err(AppError(format!(
+            "NOT saved: line {} would turn an image/textbox/formula into plain text (move whole lines unchanged, :w, then edit)",
+            n + 1
+        )));
+    }
+    for pid in deletes.iter().filter(|d| !moved_ids.contains(d.as_str())) {
+        let Some(p) = original.paragraphs.iter().find(|p| &p.id == pid) else { continue };
+        let xml = String::from_utf8_lossy(&original.original_xml[p.byte_range.0..p.byte_range.1]);
+        if xml.contains("<w:sectPr") {
+            return Err(AppError(format!("NOT saved: {pid} holds a section break; empty its text instead of deleting it")));
+        }
+        const RICH: [&str; 13] = [
+            "<w:drawing", "<w:pict", "<w:object", "<w:hyperlink", "<w:fldChar", "<w:fldSimple",
+            "<w:footnoteReference", "<w:endnoteReference", "<w:commentRangeStart",
+            "<m:oMath", "<w:del ", "<w:ins ", "<w:sym ",
+        ];
+        let rich = RICH.iter().any(|t| xml.contains(t))
+            || xml.matches("<w:bookmarkStart").count() > xml.matches("w:name=\"_GoBack\"").count();
+        let old_text = display_text(p);
+        if rich && typed.iter().any(|(_, t)| text_similarity(&old_text, t) >= 0.6) {
+            return Err(AppError(format!(
+                "NOT saved: {pid} was moved and edited at once; its link/footnote/field would be lost (move, :w, then edit)"
+            )));
         }
     }
 
@@ -455,15 +554,56 @@ pub fn apply_buffer_to_document(
     }
 
     let xml = rebuild_document_xml(&doc)?;
-    ensure_nothing_lost(&xml, &doc, &new_lines, numbering)?;
+    ensure_nothing_lost(&xml, original, &new_lines, numbering)?;
     Ok(xml)
+}
+
+/// Dòng cũ xuất hiện lại y nguyên ở chỗ khác (dd + p, :m, :sort): đổi thành
+/// Delete + chèn lại chính paragraph đó. Trả về dòng mới -> paragraph id.
+fn find_moves(
+    ops: &mut [DiffOp],
+    old: &[&str],
+    new: &[&str],
+    is_body: impl Fn(usize) -> bool,
+) -> std::collections::HashMap<usize, usize> {
+    let mut identical = vec![false; new.len()];
+    for (i, op) in ops.iter().enumerate() {
+        if let DiffOp::Keep(j) = op {
+            identical[*j] = old[i] == new[*j];
+        }
+    }
+    let mut free: std::collections::HashMap<&str, std::collections::VecDeque<usize>> = Default::default();
+    for (j, line) in new.iter().enumerate() {
+        if !identical[j] && !line.trim().is_empty() && !line.starts_with(['│', '┌', '└', '├']) {
+            free.entry(line).or_default().push_back(j);
+        }
+    }
+    let mut moved = std::collections::HashMap::new();
+    for i in 0..old.len() {
+        let changed = match ops[i] {
+            DiffOp::Delete => true,
+            DiffOp::Keep(j) => old[i] != new[j],
+        };
+        if !changed || !is_body(i) {
+            continue;
+        }
+        let Some(k) = free.get_mut(old[i]).and_then(|q| q.pop_front()) else { continue };
+        for op in ops.iter_mut() {
+            if matches!(op, DiffOp::Keep(j) if *j == k) {
+                *op = DiffOp::Delete;
+            }
+        }
+        ops[i] = DiffOp::Delete;
+        moved.insert(k, i);
+    }
+    moved
 }
 
 /// Chữ/số của 1 dòng, bỏ prefix list ở đầu mỗi ô ("1.", "c)", "iv.") vì
 /// chúng được đánh số lại khi xoá/chèn mục.
 fn content_chars(line: &str) -> impl Iterator<Item = char> + '_ {
     line.split('│').flat_map(|seg| {
-        let seg = seg.trim_start();
+        let seg = seg.trim_start_matches([' ', '┆']);
         let rest = match seg.split_once(' ') {
             Some((mark, rest))
                 if !rest.trim().is_empty()
@@ -499,7 +639,31 @@ fn ensure_nothing_lost(
                 .and_then(|o| o.media_name.clone());
         }
     }
+    // Ô bảng phải kết thúc bằng paragraph, kể cả sau bảng lồng.
+    let open_cells = |x: &[u8]| String::from_utf8_lossy(x).matches("</w:tbl></w:tc>").count();
+    if open_cells(xml) > open_cells(&old.original_xml) {
+        return Err(AppError("NOT saved: the line after a nested table cannot be deleted".to_string()));
+    }
+    if saved.paragraphs.is_empty() {
+        return Err(AppError("NOT saved: at least one paragraph must remain".to_string()));
+    }
     let out = render::render(&saved, numbering).text;
+    // Đoạn nằm trên/dưới bảng phải đúng như trong buffer.
+    let before_tables = |lines: &[&str]| {
+        let (mut text, mut inside, mut counts) = (0usize, false, Vec::new());
+        for l in lines {
+            let table = l.starts_with(['│', '┌', '└', '├']);
+            if table && (!inside || l.starts_with('┌')) {
+                counts.push(text);
+            }
+            inside = table;
+            text += usize::from(!table && content_chars(l).next().is_some());
+        }
+        counts
+    };
+    if before_tables(&out.split('\n').collect::<Vec<_>>()) != before_tables(new_lines) {
+        return Err(AppError("NOT saved: a line cannot be moved or typed across a table here".to_string()));
+    }
     let mut have: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
     for c in out.split('\n').flat_map(content_chars) {
         *have.entry(c).or_insert(0) += 1;
@@ -585,8 +749,11 @@ fn table_blocks(lines: &[&str]) -> Vec<Vec<Vec<usize>>> {
     let mut blocks = Vec::new();
     let mut current: Option<Vec<Vec<usize>>> = None;
     for (i, line) in lines.iter().enumerate() {
-        if !line.starts_with(['│', '┌', '└', '├']) {
+        // '┌' mở bảng mới, kể cả khi dính liền bảng trước
+        if !line.starts_with(['│', '└', '├']) {
             blocks.extend(current.take());
+        }
+        if !line.starts_with(['│', '┌', '└', '├']) {
             continue;
         }
         let rows = current.get_or_insert_with(|| vec![Vec::new()]);
@@ -735,6 +902,10 @@ fn strip_rendered_prefix(p: &Paragraph, old_line: &str, new_line: &str) -> Strin
     } else {
         (prefix, new_line)
     };
+    // đoạn rỗng trong bảng lồng: dòng cũ chỉ có "┆"
+    if old_text.is_empty() && old_line.starts_with('┆') {
+        return line.trim_start_matches(['┆', ' ']).to_string();
+    }
     match line.strip_prefix(prefix) {
         Some(rest) => rest.to_string(),
         None if prefix.trim().is_empty() => line.to_string(),
@@ -755,7 +926,7 @@ fn set_paragraph_text(p: &mut Paragraph, new_text: &str) -> AppResult<()> {
     for (i, r) in p.runs.iter().enumerate().filter(|(_, r)| r.is_drawing) {
         let mark = render::image_placeholder(r);
         let at = rest.find(&mark).ok_or_else(|| {
-            AppError(format!("{}: do not edit/remove {mark} (use :DocxDeleteFile)", p.id))
+            AppError(format!("{}: do not edit/remove {mark} (read-only block)", p.id))
         })?;
         groups.push((from..i, rest[..at].to_string()));
         rest = rest[at + mark.len()..].to_string();
@@ -776,7 +947,7 @@ fn set_paragraph_text(p: &mut Paragraph, new_text: &str) -> AppResult<()> {
         if runs.is_empty() {
             // Chỉ nối được vào CUỐI paragraph.
             if gi + 1 != groups.len() {
-                return Err(AppError(format!("{}: cannot type directly before an image", p.id)));
+                return Err(AppError(format!("{}: cannot type directly before a read-only block", p.id)));
             }
             append = Some(text.clone());
             continue;
@@ -923,6 +1094,8 @@ fn clone_doc(doc: &Document) -> Document {
         paragraphs: doc.paragraphs.clone(),
         body_inner_range: doc.body_inner_range,
         original_xml: doc.original_xml.clone(),
+        rels: doc.rels.clone(),
+        comments: doc.comments.clone(),
         deleted_ranges: doc.deleted_ranges.clone(),
         pending_inserts: doc.pending_inserts.clone(),
     }
